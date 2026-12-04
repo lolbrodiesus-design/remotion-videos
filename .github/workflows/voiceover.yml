@@ -113,7 +113,7 @@ jobs:
         run: |
           python voiceovers/generate.py \
             --script "voiceovers/scripts/${{ matrix.script }}.txt" \
-            --ref-audio voiceovers/voice/sharjah_ref.mp3 \
+            --ref-audio voiceovers/voice/minimax_ref.mp3 \
             --ref-text voiceovers/voice/ref_text.txt \
             --out "out/${{ matrix.script }}.wav" \
             --model "${{ inputs.model }}"
