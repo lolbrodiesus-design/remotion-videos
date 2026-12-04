@@ -1,0 +1,128 @@
+# Voicebox voiceover — full Voicebox backend (v0.6.1) on the runner.
+#
+# Same backend, same engine, same cloned voice and same single /generate call
+# as the local Voicebox runs, so the output should match the local sound as
+# closely as a different machine allows. No fixed seed in either path, so
+# runs still vary slightly.
+#
+# Why not the slim qwen-tts script (voiceover.yml)? That one calls the
+# library directly. This one runs Voicebox itself, including its internal
+# text handling, which is what the local runs use.
+#
+# Disk is the tight part: the backend venv is ~7.4 GB and the Qwen 1.7B
+# model ~4.3 GB against ~14 GB free on the runner, so installs use
+# --no-cache-dir and the web frontend is skipped entirely (API only).
+# CPU torch + torchaudio are installed FIRST from the PyTorch CPU index:
+# requirements.txt would otherwise pull the CUDA torchaudio wheel, which
+# crashes on a CPU-only runner (libcudart.so.13 missing) -- the run #1
+# failure on voiceover.yml.
+
+name: Voicebox voiceover
+
+on:
+  workflow_dispatch:
+    inputs:
+      scripts:
+        description: 'Comma-separated script slugs in voiceovers/scripts (or "all")'
+        required: true
+        default: 'mimic-and-shed'
+      model:
+        description: 'Qwen model size'
+        required: true
+        default: '1.7B'
+        type: choice
+        options: ['1.7B', '0.6B']
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      HF_HUB_DISABLE_XET: '1'
+      HF_XET_ENABLED: '0'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Checkout Voicebox v0.6.1
+        uses: actions/checkout@v4
+        with:
+          repository: jamiepine/voicebox
+          ref: v0.6.1
+          path: voicebox-src
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Disk and memory before install
+        run: df -h; free -m; python3 --version
+
+      - name: Install sox (qwen-tts warning otherwise)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sox ffmpeg
+
+      - name: Create venv and install CPU torch first
+        run: |
+          python3 -m venv vb-venv
+          vb-venv/bin/python -m pip install --upgrade pip --no-cache-dir -q
+          vb-venv/bin/python -m pip install --no-cache-dir -q torch torchaudio \
+            --index-url https://download.pytorch.org/whl/cpu
+          vb-venv/bin/python -c "import torch, torchaudio; print('torch', torch.__version__, '| cuda?', torch.cuda.is_available())"
+
+      - name: Install Voicebox backend deps
+        run: |
+          vb-venv/bin/python -m pip install --no-cache-dir -q \
+            -r voicebox-src/backend/requirements.txt
+          # Other engines' deps from the justfile, so backend import does not break
+          vb-venv/bin/python -m pip install --no-cache-dir --no-deps -q \
+            chatterbox-tts hume-tada || true
+          du -sh vb-venv; df -h
+
+      - name: Start Voicebox backend
+        working-directory: voicebox-src
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/vbdata" "$GITHUB_WORKSPACE/tmp"
+          nohup env TMPDIR="$GITHUB_WORKSPACE/tmp" \
+            "$GITHUB_WORKSPACE/vb-venv/bin/python" -m backend.main \
+            --host 127.0.0.1 --port 17493 \
+            --data-dir "$GITHUB_WORKSPACE/vbdata" \
+            > "$GITHUB_WORKSPACE/vb-backend.log" 2>&1 &
+          echo $! > "$GITHUB_WORKSPACE/vb-backend.pid"
+          for i in $(seq 1 60); do
+            if curl -sf --max-time 5 http://127.0.0.1:17493/health >/dev/null; then
+              echo "backend healthy after ${i}x5s"; exit 0
+            fi
+            sleep 5
+          done
+          echo "backend did not become healthy"; tail -50 "$GITHUB_WORKSPACE/vb-backend.log"; exit 1
+
+      - name: Generate voiceover(s) via Voicebox
+        run: |
+          mkdir -p voiceovers/output
+          IFS=',' read -ra SLUGS <<< "${{ inputs.scripts }}"
+          if [ "${{ inputs.scripts }}" = "all" ]; then
+            SLUGS=($(ls voiceovers/scripts/*.txt | xargs -n1 basename | sed 's/\.txt$//'))
+          fi
+          for slug in "${SLUGS[@]}"; do
+            echo "=== $slug ==="
+            vb-venv/bin/python voiceovers/voicebox_generate.py \
+              --script "voiceovers/scripts/${slug}.txt" \
+              --ref voiceovers/voice/sharjah_ref.mp3 \
+              --ref-text voiceovers/voice/ref_text.txt \
+              --out "voiceovers/output/${slug}-voicebox.wav" \
+              --model "${{ inputs.model }}"
+          done
+          ls -la voiceovers/output/
+
+      - name: Upload voiceover artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voiceover-voicebox
+          path: voiceovers/output/*.wav
+          retention-days: 30
+
+      - name: Backend log on failure
+        if: failure()
+        run: tail -100 vb-backend.log || true
