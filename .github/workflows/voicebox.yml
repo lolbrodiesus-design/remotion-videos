@@ -83,8 +83,14 @@ jobs:
           # newer FastAPI whose telemetry breaks every request: /health 500s
           # with "TypeError: get_logger() takes 1 positional argument but 3
           # positional arguments were given" (fastapi/telemetry/_asgi.py).
+          # ROOT CAUSE (verified by reproduction 2026-12-05): it is not
+          # FastAPI itself -- fresh pip pulls opentelemetry-api 1.46.0, in
+          # which opentelemetry._logs is deprecated and get_logger() only
+          # takes 1 argument. The local venv has opentelemetry-api 1.45.2,
+          # where get_logger(name, version, provider, schema_url) works.
           vb-venv/bin/python -m pip install --no-cache-dir -q \
-            "fastapi==0.165.0" "starlette==1.10.0" "uvicorn==0.55.0"
+            "fastapi==0.165.0" "starlette==1.10.0" "uvicorn==0.55.0" \
+            "opentelemetry-api==1.45.2"
           vb-venv/bin/python -c "import fastapi, starlette, uvicorn; print('fastapi', fastapi.__version__, '| starlette', starlette.__version__, '| uvicorn', uvicorn.__version__)"
           du -sh vb-venv; df -h
 
