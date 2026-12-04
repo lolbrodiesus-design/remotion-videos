@@ -78,6 +78,14 @@ jobs:
           # Other engines' deps from the justfile, so backend import does not break
           vb-venv/bin/python -m pip install --no-cache-dir --no-deps -q \
             chatterbox-tts hume-tada || true
+          # Pin FastAPI stack to the versions proven working on the local VM.
+          # requirements.txt only says fastapi>=0.109.0, so fresh pip pulled a
+          # newer FastAPI whose telemetry breaks every request: /health 500s
+          # with "TypeError: get_logger() takes 1 positional argument but 3
+          # positional arguments were given" (fastapi/telemetry/_asgi.py).
+          vb-venv/bin/python -m pip install --no-cache-dir -q \
+            "fastapi==0.165.0" "starlette==1.10.0" "uvicorn==0.55.0"
+          vb-venv/bin/python -c "import fastapi, starlette, uvicorn; print('fastapi', fastapi.__version__, '| starlette', starlette.__version__, '| uvicorn', uvicorn.__version__)"
           du -sh vb-venv; df -h
 
       - name: Start Voicebox backend
