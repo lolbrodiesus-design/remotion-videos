@@ -98,9 +98,13 @@ jobs:
       - name: Install slim TTS stack (CPU torch + qwen-tts)
         run: |
           python -m pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          # torchaudio MUST come from the CPU index too: qwen-tts pulls
+          # torchaudio from PyPI by default, and that CUDA wheel needs
+          # libcudart.so.13, which a CPU-only runner does not have
+          # (run #1 failed on `import qwen_tts` for exactly this).
+          pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           HF_HUB_DISABLE_XET=1 pip install qwen-tts soundfile
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg sox
           python -c "import torch, qwen_tts; print('torch', torch.__version__)"
 
       - name: Generate full voiceover (one call, no chunks)
