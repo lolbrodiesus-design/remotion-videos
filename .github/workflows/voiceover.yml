@@ -1,0 +1,126 @@
+# Bulk cloned-voice voiceovers on GitHub Actions.
+#
+# HOW TO INSTALL: this file must be added via the GitHub WEBSITE
+# (the Muse GitHub App cannot write .github/workflows/).
+# In the repo, go to .github/workflows/ -> Add file -> Create new file,
+# name it voiceover.yml, paste this whole file, commit.
+#
+# HOW TO USE: Actions tab -> "Voiceover (bulk)" -> Run workflow.
+#   scripts: "all" (every .txt in voiceovers/scripts/) or a comma list
+#            of slugs, e.g. "jinn-possessed-killer, night-witches"
+#   model:   1.7B (highest quality, default) or 0.6B (faster, lighter)
+#
+# DESIGN (per the owner's call):
+# - NO chunking. One runner generates ONE whole script in ONE model call,
+#   so the voice cannot drift between chunks.
+# - Parallelism is across SCRIPTS: each matrix job is a different video's
+#   full voiceover, all running at the same time (up to 20 concurrent on
+#   the free plan; extras queue automatically).
+# - Slim stack: qwen-tts + CPU torch only, NOT the full Voicebox install
+#   (Voicebox's 7.4 GB venv barely fits the runner's 14 GB disk).
+# - The Qwen 1.7B model (~4.3 GB) is cached in ~/.cache/huggingface
+#   between runs, so repeat runs skip the download.
+#
+# RUNNER FACTS (public repo, verified Dec 2026):
+# - Standard runners are free with unlimited minutes on public repos.
+# - Public-repo runners: 4 vCPU / 16 GB RAM / 14 GB SSD.
+# - One job can run up to 6 hours. A ~10 min voiceover takes ~1.5-3h.
+# - Finished WAVs come back as workflow artifacts (Actions tab -> run ->
+#   Artifacts). Keep the repo's voice sample in mind: voiceovers/voice/
+#   is public in this repo, so anyone can download the reference clip.
+name: Voiceover (bulk)
+
+on:
+  workflow_dispatch:
+    inputs:
+      scripts:
+        description: 'Script slugs, comma-separated, or "all"'
+        required: true
+        default: 'all'
+      model:
+        description: 'Qwen3-TTS Base size'
+        required: true
+        default: '1.7B'
+        type: choice
+        options: ['1.7B', '0.6B']
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          wanted = os.environ["WANTED"].strip()
+          slugs = sorted(
+              f[:-4] for f in os.listdir("voiceovers/scripts")
+              if f.endswith(".txt")
+          )
+          if wanted.lower() != "all":
+              keep = {s.strip() for s in wanted.split(",") if s.strip()}
+              missing = keep - set(slugs)
+              if missing:
+                  raise SystemExit(f"no script file for: {sorted(missing)}")
+              slugs = [s for s in slugs if s in keep]
+          if not slugs:
+              raise SystemExit("no scripts found in voiceovers/scripts/")
+          print(json.dumps({"script": slugs}))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("matrix=" + json.dumps({"script": slugs}) + "\n")
+          EOF
+        env:
+          WANTED: ${{ inputs.scripts }}
+
+  generate:
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache model weights
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: qwen-tts-${{ inputs.model }}-v1
+
+      - name: Install slim TTS stack (CPU torch + qwen-tts)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          HF_HUB_DISABLE_XET=1 pip install qwen-tts soundfile
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          python -c "import torch, qwen_tts; print('torch', torch.__version__)"
+
+      - name: Generate full voiceover (one call, no chunks)
+        env:
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          python voiceovers/generate.py \
+            --script "voiceovers/scripts/${{ matrix.script }}.txt" \
+            --ref-audio voiceovers/voice/sharjah_ref.mp3 \
+            --ref-text voiceovers/voice/ref_text.txt \
+            --out "out/${{ matrix.script }}.wav" \
+            --model "${{ inputs.model }}"
+          echo "--- verification ---"
+          ffprobe -v error -show_entries format=duration,size \
+            -of default=noprint_wrappers=1 "out/${{ matrix.script }}.wav"
+          ls -lh out/
+
+      - name: Upload voiceover
+        uses: actions/upload-artifact@v4
+        with:
+          name: voiceover-${{ matrix.script }}
+          path: out/${{ matrix.script }}.wav
+          retention-days: 30
